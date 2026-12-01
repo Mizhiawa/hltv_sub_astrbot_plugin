@@ -18,8 +18,8 @@
   },
   "enable_map_result_push": {
     "type": "bool",
-    "description": "非 BO1 比赛逐图播报开关",
-    "hint": "关闭后每打完一张地图不再播报，仅保留开赛提醒与整场结果推送（以及总决赛赛后 MVP 播报）",
+    "description": "非 BO1 比赛逐图播报全局默认开关",
+    "hint": "控制未单独设置群的默认行为；不同群也可由管理员在群内发送 hltv逐图开启 / hltv逐图关闭 / hltv逐图 默认 进行独立配置",
     "default": true
   },
   "request_interval_seconds": {

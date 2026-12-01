@@ -35,6 +35,9 @@ PREFIXLESS_CMD_RE = (
     r"^(?!/)(?:"
     r"hltv开启|hltv启用|hltvon|"
     r"hltv关闭|hltv禁用|hltvoff|"
+    r"hltv逐图开启|hltv单图开启|逐图播报开启|单图播报开启|hltvmapon|"
+    r"hltv逐图关闭|hltv单图关闭|逐图播报关闭|单图播报关闭|hltvmapoff|"
+    r"(?:hltv逐图|hltv单图|逐图播报|单图播报|hltvmap)(?:\s+\S+)?|"
     r"hltv重置冷却|hltv解封|hltvreset|"
     r"hltv帮助|hltv菜单|hltvhelp|"
     r"event列表|赛事列表|events|"
@@ -48,6 +51,9 @@ PREFIXLESS_CMD_RE = (
 )
 _PREFIXLESS_PARSE_RE = re.compile(
     r"^(?P<cmd>hltv开启|hltv启用|hltvon|hltv关闭|hltv禁用|hltvoff|"
+    r"hltv逐图开启|hltv单图开启|逐图播报开启|单图播报开启|hltvmapon|"
+    r"hltv逐图关闭|hltv单图关闭|逐图播报关闭|单图播报关闭|hltvmapoff|"
+    r"hltv逐图|hltv单图|逐图播报|单图播报|hltvmap|"
     r"hltv重置冷却|hltv解封|hltvreset|"
     r"hltv帮助|hltv菜单|hltvhelp|event列表|赛事列表|events|"
     r"我的订阅|订阅列表|mysub|matches列表|比赛列表|matches|"
@@ -414,6 +420,109 @@ class HLTVSubPlugin(Star):
         yield _disable_t2i(event.plain_result("❌ HLTV 订阅功能已关闭"))
         self._stop(event)
 
+    def _format_map_push_status(self, group_id: str) -> str:
+        default_val = self.plugin_config.enable_map_result_push
+        override = self.data_manager.get_map_result_push_override(group_id)
+        effective = default_val if override is None else override
+        source = "本群独立设置" if override is not None else "跟随全局默认"
+        if effective:
+            return f"✅ 已开启（{source}，BO3/BO5 每图结束播报）"
+        return f"❌ 已关闭（{source}，仅播报开赛提醒与整场结果）"
+
+    async def _apply_map_push_setting(
+        self, event: AstrMessageEvent, target: bool | None
+    ):
+        if not await self._has_manage_permission(event):
+            yield _disable_t2i(
+                event.plain_result("❌ 权限不足：仅群主、群管理员或 Bot 管理员可执行此操作")
+            )
+            self._stop(event)
+            return
+        group_id = str(event.get_group_id() or "").strip()
+        umo = getattr(event, "unified_msg_origin", "") or ""
+        try:
+            self.data_manager.set_map_result_push(group_id, target, umo=umo)
+        except OSError:
+            logger.exception("[HLTV] 分群逐图播报开关保存失败")
+            yield _disable_t2i(event.plain_result("修改未完成：保存数据失败"))
+            self._stop(event)
+            return
+
+        notice = (
+            "\n（提示：本群尚未开启 HLTV 推送，发送 hltv开启 后生效）"
+            if not self.data_manager.is_enabled(group_id)
+            else ""
+        )
+        if target is True:
+            msg = f"✅ 本群非 BO1 比赛逐图播报已开启（BO3/BO5 每打完一张图将立即播报）{notice}"
+        elif target is False:
+            msg = f"❌ 本群非 BO1 比赛逐图播报已关闭（仅保留开赛提醒与整场结果推送）{notice}"
+        else:
+            global_str = "开启" if self.plugin_config.enable_map_result_push else "关闭"
+            msg = f"🔄 本群非 BO1 比赛逐图播报已恢复跟随全局默认（当前全局：{global_str}）{notice}"
+        yield _disable_t2i(event.plain_result(msg))
+        self._stop(event)
+
+    @filter.event_message_type(filter.EventMessageType.GROUP_MESSAGE)
+    @filter.command(
+        "hltv逐图开启",
+        alias={"hltv单图开启", "逐图播报开启", "单图播报开启", "hltvmapon"},
+    )
+    async def cmd_hltv_map_push_on(self, event: AstrMessageEvent):
+        """开启本群非 BO1 比赛逐图播报。"""
+        async for r in self._apply_map_push_setting(event, True):
+            yield r
+
+    @filter.event_message_type(filter.EventMessageType.GROUP_MESSAGE)
+    @filter.command(
+        "hltv逐图关闭",
+        alias={"hltv单图关闭", "逐图播报关闭", "单图播报关闭", "hltvmapoff"},
+    )
+    async def cmd_hltv_map_push_off(self, event: AstrMessageEvent):
+        """关闭本群非 BO1 比赛逐图播报。"""
+        async for r in self._apply_map_push_setting(event, False):
+            yield r
+
+    @filter.event_message_type(filter.EventMessageType.GROUP_MESSAGE)
+    @filter.command(
+        "hltv逐图",
+        alias={"hltv单图", "逐图播报", "单图播报", "hltvmap"},
+    )
+    async def cmd_hltv_map_push(self, event: AstrMessageEvent, action: str = ""):
+        """查看或设置本群非 BO1 比赛逐图播报开关（开启 / 关闭 / 默认）。"""
+        arg = str(action or "").strip().lower()
+        if not arg or arg in {"状态", "status"}:
+            group_id = str(event.get_group_id() or "").strip()
+            status_line = self._format_map_push_status(group_id)
+            global_str = "开启" if self.plugin_config.enable_map_result_push else "关闭"
+            yield _disable_t2i(
+                event.plain_result(
+                    f"🗺️ 本群非 BO1 逐图播报状态：{status_line}\n"
+                    f"全局默认配置：{global_str}\n\n"
+                    f"管理指令：hltv逐图开启 / hltv逐图关闭 / hltv逐图 默认"
+                )
+            )
+            self._stop(event)
+            return
+
+        if arg in {"开启", "开", "启用", "on", "1", "true", "yes"}:
+            target: bool | None = True
+        elif arg in {"关闭", "关", "禁用", "off", "0", "false", "no"}:
+            target = False
+        elif arg in {"默认", "重置", "跟随全局", "恢复默认", "default", "reset"}:
+            target = None
+        else:
+            yield _disable_t2i(
+                event.plain_result(
+                    "参数无效，请使用：hltv逐图 开启 / hltv逐图 关闭 / hltv逐图 默认"
+                )
+            )
+            self._stop(event)
+            return
+
+        async for r in self._apply_map_push_setting(event, target):
+            yield r
+
     @filter.event_message_type(filter.EventMessageType.GROUP_MESSAGE)
     @filter.command("hltv重置冷却", alias={"hltv解封", "hltvreset"})
     async def cmd_hltv_reset_cooldown(self, event: AstrMessageEvent):
@@ -437,11 +546,7 @@ class HLTVSubPlugin(Star):
         enabled = self.data_manager.is_enabled(group_id)
         sub_count = len(self.data_manager.get_subscribed_events())
         status_str = "✅ 已开启" if enabled else "❌ 未开启（管理员发送 hltv开启 启用）"
-        map_push_str = (
-            "✅ 已开启（BO3/BO5 每图结束播报）"
-            if self.plugin_config.enable_map_result_push
-            else "❌ 已关闭（仅播报开赛提醒与整场结果）"
-        )
+        map_push_str = self._format_map_push_status(group_id)
         proxy_str = (
             f"✅ 已启用 ({self.plugin_config.proxy_url})"
             if self.plugin_config.proxy_url
@@ -450,11 +555,12 @@ class HLTVSubPlugin(Star):
         help_text = (
             f"🎯 HLTV CS 赛事订阅插件\n"
             f"当前本群状态：{status_str}\n"
-            f"非 BO1 逐图播报：{map_push_str}\n"
+            f"本群非 BO1 逐图播报：{map_push_str}\n"
             f"代理加速状态：{proxy_str}\n"
             f"全局已订阅赛事：{sub_count} 个\n\n"
             f"📌 管理指令（群主/群管/Bot管理员）：\n"
             f"• hltv开启 / hltv关闭 — 开关本群推送与查询\n"
+            f"• hltv逐图开启 / hltv逐图关闭 / hltv逐图 默认 — 独立设置本群非 BO1 逐图播报\n"
             f"• hltv重置冷却 — 手动清空访问冷却锁（别名：hltv解封 / hltvreset）\n"
             f"• event订阅 <赛事ID> — 订阅指定赛事（别名：订阅赛事 / subscribe）\n"
             f"• event取消订阅 <赛事ID> — 取消订阅（别名：取消订阅赛事 / unsubscribe）\n\n"
@@ -463,7 +569,8 @@ class HLTVSubPlugin(Star):
             f"• 我的订阅 — 查看已订阅赛事列表（别名：订阅列表 / mysub）\n"
             f"• matches列表 — 查看订阅赛事近期赛程（别名：比赛列表 / matches）\n"
             f"• results列表 — 查看订阅赛事近期赛果（别名：结果列表 / results）\n"
-            f"• stats [比赛ID] — 查看单场或最新比赛详细数据（别名：比赛数据 / 数据）"
+            f"• stats [比赛ID] — 查看单场或最新比赛详细数据（别名：比赛数据 / 数据）\n"
+            f"• hltv逐图 — 查看本群当前逐图播报开关状态"
         )
         yield _disable_t2i(event.plain_result(help_text))
         self._stop(event)
@@ -838,6 +945,12 @@ class HLTVSubPlugin(Star):
             gen = self.cmd_hltv_enable(event)
         elif cmd in {"hltv关闭", "hltv禁用", "hltvoff"}:
             gen = self.cmd_hltv_disable(event)
+        elif cmd in {"hltv逐图开启", "hltv单图开启", "逐图播报开启", "单图播报开启", "hltvmapon"}:
+            gen = self.cmd_hltv_map_push_on(event)
+        elif cmd in {"hltv逐图关闭", "hltv单图关闭", "逐图播报关闭", "单图播报关闭", "hltvmapoff"}:
+            gen = self.cmd_hltv_map_push_off(event)
+        elif cmd in {"hltv逐图", "hltv单图", "逐图播报", "单图播报", "hltvmap"}:
+            gen = self.cmd_hltv_map_push(event, arg)
         elif cmd in {"hltv重置冷却", "hltv解封", "hltvreset"}:
             gen = self.cmd_hltv_reset_cooldown(event)
         elif cmd in {"hltv帮助", "hltv菜单", "hltvhelp"}:

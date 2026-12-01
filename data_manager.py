@@ -29,6 +29,8 @@ class GroupData:
     enabled: bool = False
     # AstrBot 会话统一来源（如 aiocqhttp:GroupMessage:123456789）；空串时由 SnowLuma/OneBot 适配器兜底发送
     umo: str = ""
+    # 分群非 BO1 逐图播报开关：None 跟随全局配置 enable_map_result_push；True/False 为本群独立覆写
+    map_result_push: bool | None = None
 
 
 NotifiedKind = Literal["starts", "results", "map_results"]
@@ -68,10 +70,15 @@ class DataManager:
             platform_id = str(item.get("platform_id", "") or "").strip()
             if not umo and platform_id:
                 umo = f"{platform_id}:GroupMessage:{gid}"
+            raw_map_push = item.get("map_result_push")
+            map_result_push = (
+                bool(raw_map_push) if isinstance(raw_map_push, bool) else None
+            )
             self._groups[gid] = GroupData(
                 group_id=gid,
                 enabled=bool(item.get("enabled", False)),
                 umo=umo,
+                map_result_push=map_result_push,
             )
 
         raw_subs = raw.get("global_subscriptions")
@@ -150,10 +157,48 @@ class DataManager:
         gid = _norm_group_id(group_id)
         existing = self._groups.get(gid)
         resolved_umo = umo or (existing.umo if existing else "")
+        resolved_map_push = existing.map_result_push if existing else None
         self._save(
             groups={
                 **self._groups,
-                gid: GroupData(group_id=gid, enabled=enabled, umo=resolved_umo),
+                gid: GroupData(
+                    group_id=gid,
+                    enabled=enabled,
+                    umo=resolved_umo,
+                    map_result_push=resolved_map_push,
+                ),
+            }
+        )
+
+    def get_map_result_push_override(self, group_id: str | int) -> bool | None:
+        """返回本群逐图播报独立覆写值（None 表示跟随全局默认）。"""
+        group = self._groups.get(_norm_group_id(group_id))
+        return group.map_result_push if group is not None else None
+
+    def is_map_result_push_enabled(
+        self, group_id: str | int, *, default: bool
+    ) -> bool:
+        """返回本群当前生效的非 BO1 逐图播报状态。"""
+        override = self.get_map_result_push_override(group_id)
+        return default if override is None else override
+
+    def set_map_result_push(
+        self, group_id: str | int, enabled: bool | None, *, umo: str = ""
+    ) -> None:
+        """设置本群逐图播报开关（True 开启 / False 关闭 / None 恢复跟随全局默认）。"""
+        gid = _norm_group_id(group_id)
+        existing = self._groups.get(gid)
+        resolved_enabled = existing.enabled if existing else False
+        resolved_umo = umo or (existing.umo if existing else "")
+        self._save(
+            groups={
+                **self._groups,
+                gid: GroupData(
+                    group_id=gid,
+                    enabled=resolved_enabled,
+                    umo=resolved_umo,
+                    map_result_push=enabled,
+                ),
             }
         )
 
@@ -198,6 +243,21 @@ class DataManager:
         if not self.is_subscribed(event_id):
             return []
         return [g for g in self._groups.values() if g.enabled]
+
+    def get_map_result_groups_by_event(
+        self, event_id: str, *, default: bool
+    ) -> list[GroupData]:
+        """获取某赛事中同时启用了 HLTV 与非 BO1 逐图播报的目标群列表。"""
+        return [
+            g
+            for g in self.get_enabled_groups_by_event(event_id)
+            if (default if g.map_result_push is None else g.map_result_push)
+        ]
+
+    def has_any_map_result_push_groups(
+        self, event_id: str, *, default: bool
+    ) -> bool:
+        return bool(self.get_map_result_groups_by_event(event_id, default=default))
 
     def get_subscription(self, event_id: str) -> EventSubscription | None:
         return next(

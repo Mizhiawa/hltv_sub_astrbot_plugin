@@ -251,7 +251,9 @@ class HLTVHandler:
             self._note_matches_availability(event_id, snapshot.meta)
             for match in self._due_reminders(snapshot, result):
                 await self.send_match_reminder(sub, match)
-            if self._config.enable_map_result_push:
+            if self._data.has_any_map_result_push_groups(
+                event_id, default=self._config.enable_map_result_push
+            ):
                 for completed_map in await self._completed_maps(sub, snapshot):
                     await self.send_completed_map_result(event_id, completed_map)
             results = await self._client.get_event_results(event_id, max_results=5)
@@ -459,13 +461,18 @@ class HLTVHandler:
         text: str | None,
         image_bytes: bytes,
         desc: str,
+        groups: list[GroupData] | None = None,
     ) -> bool:
-        """发到所有开启的群；有一个群成功就算推送过，全失败留给下轮重试。"""
-        groups = self._data.get_enabled_groups_by_event(event_id)
-        if not groups:
+        """发到目标群；有一个群成功就算推送过，全失败留给下轮重试。"""
+        target_groups = (
+            self._data.get_enabled_groups_by_event(event_id)
+            if groups is None
+            else groups
+        )
+        if not target_groups:
             return False
         sent = False
-        for group in groups:
+        for group in target_groups:
             try:
                 await self._send_to_group(group, text, image_bytes)
                 sent = True
@@ -598,7 +605,10 @@ class HLTVHandler:
     async def send_completed_map_result(
         self, event_id: str, completed: CompletedMapResult
     ) -> None:
-        if not self._config.enable_map_result_push:
+        target_groups = self._data.get_map_result_groups_by_event(
+            event_id, default=self._config.enable_map_result_push
+        )
+        if not target_groups:
             return
         match = completed.match
         score_line = (
@@ -614,5 +624,11 @@ class HLTVHandler:
             return
         text = f"🗺️ 地图已结束 · BO{match.maps} 图{completed.map_index}\n{score_line}\n\n"
         desc = f"单图结果 {match.team1} vs {match.team2} {completed.map_name}"
-        if await self._broadcast(event_id, text=text, image_bytes=img, desc=desc):
+        if await self._broadcast(
+            event_id,
+            text=text,
+            image_bytes=img,
+            desc=desc,
+            groups=target_groups,
+        ):
             self._data.mark_notified("map_results", completed.notification_id)
