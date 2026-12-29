@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
+from contextlib import suppress
 from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timedelta
 from typing import Literal
@@ -28,6 +29,11 @@ from .render import HLTVRenderer
 
 UPCOMING_WINDOW_HOURS = 72
 OVERDUE_THRESHOLD_MINUTES = 30
+ACTIVE_LEAD_MINUTES = 15
+# 前场严重拖堂时，挂在 matches 页上已过开赛点（含 TBD）但在 3 小时内的比赛仍保持活跃态。
+STALE_OVERDUE_HOURS = 3
+MAP_COOLDOWN_MINUTES = 20
+ACTIVE_MATCH_EXPIRE_HOURS = 8
 MVP_WATCH_HOURS = 3
 EventState = Literal["ONGOING", "UPCOMING", "NOT_ONGOING", "ENDED", "UNKNOWN"]
 
@@ -215,6 +221,9 @@ class HLTVHandler:
         self._has_active_platform = has_active_platform
         self._initialized_events: set[str] = set()
         self._unavailable_matches: set[str] = set()
+        self._active_matches: dict[str, set[str]] = self._data.get_active_matches()
+        self._active_first_seen: dict[str, datetime] = {}
+        self._next_map_check_at: dict[str, datetime] = {}
 
     def active_subscriptions(self) -> list[EventSubscription]:
         """只抓进行中或 UPCOMING_WINDOW_HOURS 内开赛的赛事。"""
@@ -230,6 +239,79 @@ class HLTVHandler:
         subscribed = self._data.get_all_subscribed_event_ids()
         self._initialized_events.intersection_update(subscribed)
         self._unavailable_matches.intersection_update(subscribed)
+        for event_id in list(self._active_matches):
+            if event_id not in subscribed:
+                self._active_matches.pop(event_id, None)
+                with suppress(OSError):
+                    self._data.remove_active_matches(event_id)
+        tracked = {mid for mids in self._active_matches.values() for mid in mids}
+        for mid in list(self._next_map_check_at):
+            if mid not in tracked:
+                self._next_map_check_at.pop(mid, None)
+        for mid in list(self._active_first_seen):
+            if mid not in tracked:
+                self._active_first_seen.pop(mid, None)
+
+    def _to_aware(self, iso_ts: str) -> datetime | None:
+        if not iso_ts:
+            return None
+        try:
+            dt = datetime.fromisoformat(iso_ts)
+        except ValueError:
+            return None
+        return dt.astimezone(self._tz) if dt.tzinfo is not None else self._tz.localize(dt)
+
+    def _sync_active_matches(self, event_id: str) -> None:
+        with suppress(OSError):
+            self._data.set_active_matches(
+                event_id, self._active_matches.get(event_id, set())
+            )
+
+    def _prune_active_matches(
+        self, event_id: str, live_ids: set[str], now: datetime
+    ) -> set[str]:
+        active = self._active_matches.get(event_id)
+        if not active:
+            return set()
+        expire_delta = timedelta(hours=ACTIVE_MATCH_EXPIRE_HOURS)
+        for mid in list(active):
+            if self._data.is_notified("results", mid):
+                active.discard(mid)
+                self._next_map_check_at.pop(mid, None)
+                self._active_first_seen.pop(mid, None)
+                continue
+            if mid in live_ids:
+                self._active_first_seen.setdefault(mid, now)
+                continue
+            started_iso = self._data.get_notified_at("starts", mid)
+            ref_time = self._to_aware(started_iso) if started_iso else None
+            if ref_time is None:
+                ref_time = self._active_first_seen.setdefault(mid, now)
+            if now - ref_time > expire_delta:
+                active.discard(mid)
+                self._next_map_check_at.pop(mid, None)
+                self._active_first_seen.pop(mid, None)
+                logger.debug(
+                    f"[HLTV] 待出结果比赛超时清理: event={event_id}, match={mid}"
+                )
+        if not active:
+            self._active_matches.pop(event_id, None)
+            return set()
+        return active
+
+    def _should_fetch_results(
+        self, active: set[str], live_ids: set[str], now: datetime
+    ) -> bool:
+        cooldown = timedelta(minutes=MAP_COOLDOWN_MINUTES)
+        for mid in active:
+            # 已下播/不在直播列表时立刻查结果（覆盖速推/退赛/重启期间完赛）
+            if mid not in live_ids:
+                return True
+            started_iso = self._data.get_notified_at("starts", mid)
+            started_at = self._to_aware(started_iso) if started_iso else None
+            if started_at is None or now - started_at >= cooldown:
+                return True
+        return False
 
     async def run_check_for_event(self, sub: EventSubscription) -> EventCheckResult:
         """执行单个赛事的一轮检查。"""
@@ -245,21 +327,39 @@ class HLTVHandler:
                 await self.check_event_mvp(sub)
                 return result
 
+            now = datetime.now(self._tz)
             if event_id not in self._initialized_events:
                 await self.initialize_event_results_as_notified(event_id)
             snapshot = await self._client.get_event_matches(event_id)
             self._note_matches_availability(event_id, snapshot.meta)
-            for match in self._due_reminders(snapshot, result):
-                await self.send_match_reminder(sub, match)
+            live_ids = {h.match_id for h in snapshot.hints if h.is_live}
+            for match in self._due_reminders(event_id, snapshot, result, now):
+                if await self.send_match_reminder(sub, match):
+                    self._active_matches.setdefault(event_id, set()).add(match.id)
+                    self._active_first_seen.setdefault(match.id, now)
             if self._data.has_any_map_result_push_groups(
                 event_id, default=self._config.enable_map_result_push
             ):
-                for completed_map in await self._completed_maps(sub, snapshot):
-                    await self.send_completed_map_result(event_id, completed_map)
-            results = await self._client.get_event_results(event_id, max_results=5)
-            for r in results:
-                if not self._data.is_notified("results", r.id):
-                    await self.send_match_result(sub, r, check=result)
+                await self._check_completed_maps(sub, snapshot, now)
+
+            active = self._prune_active_matches(event_id, live_ids, now)
+            if self._should_fetch_results(active, live_ids, now):
+                results = await self._client.get_event_results(
+                    event_id, max_results=5
+                )
+                for r in results:
+                    if self._data.is_notified("results", r.id):
+                        continue
+                    if await self.send_match_result(sub, r, check=result):
+                        active.discard(r.id)
+                        self._next_map_check_at.pop(r.id, None)
+                        self._active_first_seen.pop(r.id, None)
+                    else:
+                        # stats 尚未同步完或广播失败，保留活跃态确保下轮 3 分钟重试
+                        self._active_matches.setdefault(event_id, set()).add(r.id)
+                        self._active_first_seen.setdefault(r.id, now)
+            if self._prune_active_matches(event_id, live_ids, now):
+                result.is_active = True
         except HLTVFetchError as e:
             result.retry_at = e.retry_at
             result.has_error = True
@@ -267,6 +367,8 @@ class HLTVHandler:
         except Exception as e:
             result.has_error = True
             logger.exception(f"[HLTV] 检查失败(event={event_id}): {e}")
+        finally:
+            self._sync_active_matches(event_id)
 
         return result
 
@@ -282,26 +384,37 @@ class HLTVHandler:
             logger.info(f"[HLTV] 赛事 {event_id} matches 页面恢复")
 
     def _due_reminders(
-        self, snapshot: EventMatchesPage, check: EventCheckResult
+        self,
+        event_id: str,
+        snapshot: EventMatchesPage,
+        check: EventCheckResult,
+        now: datetime,
     ) -> list[MatchInfo]:
-        now = datetime.now(self._tz)
-        if any(h.is_live for h in snapshot.hints):
-            check.live_seen_at = now
-
-        waits: list[int] = []
+        """顺带算出调度用的活跃态与最近开赛时间，并登记直播中的比赛。"""
+        lead_sec = ACTIVE_LEAD_MINUTES * 60
+        overdue_watch_sec = STALE_OVERDUE_HOURS * 3600
+        upcoming_times: list[datetime] = []
         for h in snapshot.hints:
             if h.is_live:
+                check.is_active = True
+                if not self._data.is_notified("results", h.match_id):
+                    self._active_matches.setdefault(event_id, set()).add(h.match_id)
+                    self._active_first_seen.setdefault(h.match_id, now)
+                continue
+            if self._data.is_notified("results", h.match_id):
                 continue
             if h.start_time is None:
                 if not h.is_tbd:
-                    waits.append(0)
+                    check.is_active = True
                 continue
             seconds_until = (h.start_time - now).total_seconds()
             if seconds_until > 0:
-                waits.append(int(seconds_until // 60))
-            elif -seconds_until <= OVERDUE_THRESHOLD_MINUTES * 60:
-                waits.append(0)
-        check.next_minutes_hint = min(waits, default=None)
+                upcoming_times.append(h.start_time)
+                if seconds_until <= lead_sec:
+                    check.is_active = True
+            elif -seconds_until <= overdue_watch_sec:
+                check.is_active = True
+        check.next_match_at = min(upcoming_times, default=None)
 
         due = [
             match
@@ -321,27 +434,41 @@ class HLTVHandler:
             )
         return due
 
-    async def _completed_maps(
-        self, sub: EventSubscription, snapshot: EventMatchesPage
-    ) -> list[CompletedMapResult]:
-        completed: list[CompletedMapResult] = []
+    async def _check_completed_maps(
+        self,
+        sub: EventSubscription,
+        snapshot: EventMatchesPage,
+        now: datetime,
+    ) -> None:
+        """带 20 分钟物理冷却窗的 BO3/BO5 单图探测，避免每图前半段空扫。"""
+        cooldown = timedelta(minutes=MAP_COOLDOWN_MINUTES)
         for match in snapshot.matches:
             if not match.is_live or match.maps not in {"3", "5"}:
                 continue
+            next_at = self._next_map_check_at.get(match.id)
+            if next_at is None:
+                started_iso = self._data.get_notified_at("starts", match.id)
+                base = (self._to_aware(started_iso) if started_iso else None) or now
+                next_at = base + cooldown
+                self._next_map_check_at[match.id] = next_at
+            if now < next_at:
+                continue
+
             stats = await self._client.get_match_stats(
                 match.id,
                 team1=match.team1,
                 team2=match.team2,
                 event_title=sub.event_title,
             )
-            completed.extend(
-                candidate
-                for candidate in build_completed_map_results(match, stats)
-                if not self._data.is_notified(
-                    "map_results", candidate.notification_id
-                )
-            )
-        return completed
+            sent_any = False
+            for candidate in build_completed_map_results(match, stats):
+                if self._data.is_notified("map_results", candidate.notification_id):
+                    continue
+                if await self.send_completed_map_result(sub.event_id, candidate):
+                    sent_any = True
+            if sent_any:
+                # 推完一张非决胜图后跳过图间休息与下一图前半段空扫
+                self._next_map_check_at[match.id] = now + cooldown
 
     async def initialize_event_results_as_notified(self, event_id: str) -> None:
         """首次检查和订阅进行中赛事时调用：把当前已有结果先标记为已推送，避免推历史结果。"""
@@ -349,8 +476,12 @@ class HLTVHandler:
         self._mark_existing_results(event_id, results)
 
     def _mark_existing_results(self, event_id: str, results: list[ResultInfo]) -> None:
+        # 跳过持久化恢复的活跃比赛，避免 Bot 重启期间刚好打完的比赛被误标为历史已推送
+        tracked_active = self._active_matches.get(event_id, set())
         count = 0
         for r in results:
+            if r.id in tracked_active:
+                continue
             if not self._data.is_notified("results", r.id):
                 self._data.mark_notified("results", r.id)
                 count += 1
@@ -373,13 +504,14 @@ class HLTVHandler:
         )
         return True
 
-    async def daily_maintenance(self) -> None:
-        """清过期去重；已结束的赛事补发漏掉的赛果，全部发完后自动退订。"""
+    async def daily_maintenance(self) -> list[str]:
+        """清过期去重；已结束的赛事补发漏掉的赛果，全部发完后自动退订。返回本次补全日期的赛事 ID。"""
+        refreshed_event_ids: list[str] = []
         cleaned = self._data.cleanup_notified_state(self._config.notified_ttl_days)
         if cleaned:
             logger.info(f"[HLTV] 已清理 {cleaned} 条过期去重记录")
         if not self._data.has_enabled_groups():
-            return
+            return refreshed_event_ids
 
         for event_id in sorted(self._data.get_all_subscribed_event_ids()):
             try:
@@ -390,6 +522,7 @@ class HLTVHandler:
                 if state == "UNKNOWN":
                     if not await self._try_refresh_subscription_meta(event_id):
                         continue
+                    refreshed_event_ids.append(event_id)
                     sub = self._data.get_subscription(event_id)
                     state = get_event_state(
                         sub, datetime.now(self._tz), self._end_grace_days
@@ -423,6 +556,7 @@ class HLTVHandler:
                 break
             except Exception as e:
                 logger.exception(f"[HLTV] 维护赛事 {event_id} 失败，保留订阅：{e}")
+        return refreshed_event_ids
 
     async def auto_subscribe_big_events(self) -> list[str]:
         """抓取 /events，订阅尚未订阅的 big events。"""
@@ -449,6 +583,7 @@ class HLTVHandler:
                 )
             )
         ]
+        self._data.mark_auto_sub_done()
         logger.info(
             "[HLTV] 自动订阅完成: " + (", ".join(added) if added else "无新赛事")
         )
@@ -487,7 +622,7 @@ class HLTVHandler:
 
     async def send_match_reminder(
         self, sub: EventSubscription, match: MatchInfo
-    ) -> None:
+    ) -> bool:
         try:
             stats = await self._client.get_match_stats(
                 match.id,
@@ -519,7 +654,7 @@ class HLTVHandler:
             img = await self._renderer.render_reminder(match, stats, sub.event_title)
         except Exception as e:
             logger.exception(f"[HLTV] 渲染比赛提醒 {match.id} 失败，下轮将重试: {e}")
-            return
+            return False
         if await self._broadcast(
             sub.event_id,
             text=None,
@@ -527,6 +662,8 @@ class HLTVHandler:
             desc=f"比赛提醒 {match.team1} vs {match.team2}",
         ):
             self._data.mark_notified("starts", match.id)
+            return True
+        return False
 
     async def send_match_result(
         self,
@@ -534,7 +671,7 @@ class HLTVHandler:
         result: ResultInfo,
         *,
         check: EventCheckResult | None = None,
-    ) -> None:
+    ) -> bool:
         try:
             stats = await self._client.get_match_stats(
                 result.id,
@@ -546,7 +683,7 @@ class HLTVHandler:
                 logger.info(
                     f"[HLTV] match {result.id} stats 未准备好：{block_reason}，跳过本次推送等待下次轮询"
                 )
-                return
+                return False
             score_line = f"{result.team1} {result.score1}:{result.score2} {result.team2}"
             img = await self._renderer.render_stats(stats)
             text = f"🏁 比赛已结束\n{score_line}\n\n"
@@ -556,18 +693,19 @@ class HLTVHandler:
             if check is not None:
                 check.has_error = True
             logger.exception(f"[HLTV] 处理比赛结果 {result.id} 失败: {e}")
-            return
+            return False
 
         desc = f"比赛结果 {result.team1} vs {result.team2}"
         if not await self._broadcast(
             sub.event_id, text=text, image_bytes=img, desc=desc
         ):
-            return
+            return False
         self._data.mark_notified("results", result.id)
         current = self._data.get_subscription(sub.event_id)
         if stats.is_grand_final and current is not None and not current.mvp_status:
             self._data.set_mvp_status(sub.event_id, "watching")
             logger.info(f"[HLTV] 决赛已推送，开始等待 MVP (event={sub.event_id})")
+        return True
 
     async def check_event_mvp(self, sub: EventSubscription) -> None:
         try:
@@ -604,12 +742,12 @@ class HLTVHandler:
 
     async def send_completed_map_result(
         self, event_id: str, completed: CompletedMapResult
-    ) -> None:
+    ) -> bool:
         target_groups = self._data.get_map_result_groups_by_event(
             event_id, default=self._config.enable_map_result_push
         )
         if not target_groups:
-            return
+            return False
         match = completed.match
         score_line = (
             f"{match.team1} {completed.score1_after_map}:"
@@ -621,7 +759,7 @@ class HLTVHandler:
             logger.exception(
                 f"[HLTV] 渲染单图结果 {completed.notification_id} 失败: {e}"
             )
-            return
+            return False
         text = f"🗺️ 地图已结束 · BO{match.maps} 图{completed.map_index}\n{score_line}\n\n"
         desc = f"单图结果 {match.team1} vs {match.team2} {completed.map_name}"
         if await self._broadcast(
@@ -632,3 +770,5 @@ class HLTVHandler:
             groups=target_groups,
         ):
             self._data.mark_notified("map_results", completed.notification_id)
+            return True
+        return False

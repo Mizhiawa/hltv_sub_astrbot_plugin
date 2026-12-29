@@ -11,20 +11,26 @@ from datetime import date, datetime, time, timedelta
 import pytz
 
 from .config import PluginConfig
-from .data_manager import DataManager
+from .data_manager import DataManager, EventSubscription
 from .handler import UPCOMING_WINDOW_HOURS, HLTVHandler, get_event_state
 from .log_compat import logger
+from .models import EventCheckResult
 from .parsers.common import localize_dt
 
-DEFAULT_INTERVAL_MINUTES = 3
-ADAPTIVE_INTERVAL_TABLE = [(60, 3), (6 * 60, 30), (24 * 60, 180)]
-POST_LIVE_GRACE_MINUTES = 30
+ACTIVE_INTERVAL_MINUTES = 3
+NEAR_IDLE_WINDOW_MINUTES = 120
+NEAR_IDLE_INTERVAL_MINUTES = 30
+IDLE_INTERVAL_MINUTES = 180
+PRE_MATCH_WAKE_MINUTES = 10
+MVP_INITIAL_WAIT_MINUTES = 15
+MVP_POLL_INTERVAL_MINUTES = 10
+ERROR_BACKOFF_MINUTES = (5, 15, 30, 60)
 
 
 @dataclass
 class _Schedule:
     next_check_at: datetime
-    last_live_seen_at: datetime | None = None
+    consecutive_errors: int = 0
 
 
 class HLTVScheduler:
@@ -112,6 +118,15 @@ class HLTVScheduler:
                 except Exception as exc:
                     logger.exception(f"[HLTV] 自动订阅周期任务异常: {exc}")
 
+    def _to_aware(self, iso_ts: str) -> datetime | None:
+        if not iso_ts:
+            return None
+        try:
+            dt = datetime.fromisoformat(iso_ts)
+        except ValueError:
+            return None
+        return dt.astimezone(self._tz) if dt.tzinfo is not None else self._tz.localize(dt)
+
     def sync_events(self, *, wake: bool = False) -> None:
         subscribed = self._data.get_all_subscribed_event_ids()
         now = datetime.now(self._tz)
@@ -137,7 +152,10 @@ class HLTVScheduler:
             return
         if not self._had_receivers:
             self._had_receivers = True
-            await self.auto_subscribe_big_events()
+            if not self._data.get_all_subscribed_event_ids():
+                await self.auto_subscribe_big_events()
+            else:
+                await self.auto_subscribe_big_events_if_due()
         self.sync_events()
         for event_id in sorted(self._events):
             schedule = self._events.get(event_id)
@@ -172,44 +190,103 @@ class HLTVScheduler:
             return
 
         now = datetime.now(self._tz)
-        if result.live_seen_at is not None:
-            schedule.last_live_seen_at = result.live_seen_at
-        in_grace = (
-            schedule.last_live_seen_at is not None
-            and now - schedule.last_live_seen_at
-            <= timedelta(minutes=POST_LIVE_GRACE_MINUTES)
+        schedule.next_check_at = self._compute_next_check_at(
+            sub, result, schedule, now
         )
-        watching_mvp = sub.mvp_status == "watching"
-        if result.has_error or in_grace or watching_mvp:
-            minutes = DEFAULT_INTERVAL_MINUTES
-        elif result.next_minutes_hint is None:
-            minutes = 360
-        else:
-            minutes = next(
-                (
-                    interval
-                    for upper, interval in ADAPTIVE_INTERVAL_TABLE
-                    if result.next_minutes_hint <= upper
-                ),
-                360,
-            )
-        jitter = random.randint(0, max(0, self._config.scheduler_jitter_seconds))
-        schedule.next_check_at = now + timedelta(minutes=minutes, seconds=jitter)
-        if result.retry_at:
-            schedule.next_check_at = max(
-                schedule.next_check_at,
-                datetime.fromtimestamp(result.retry_at, self._tz),
-            )
         logger.debug(
             f"[HLTV] 赛事 {event_id} 下次检查：{schedule.next_check_at.isoformat()}"
         )
 
+    def _compute_next_check_at(
+        self,
+        sub: EventSubscription,
+        result: EventCheckResult,
+        schedule: _Schedule,
+        now: datetime,
+    ) -> datetime:
+        jitter = timedelta(
+            seconds=random.randint(0, max(0, self._config.scheduler_jitter_seconds))
+        )
+        if result.has_error:
+            schedule.consecutive_errors += 1
+            idx = min(schedule.consecutive_errors - 1, len(ERROR_BACKOFF_MINUTES) - 1)
+            next_at = now + timedelta(minutes=ERROR_BACKOFF_MINUTES[idx]) + jitter
+            if result.retry_at:
+                next_at = max(
+                    next_at, datetime.fromtimestamp(result.retry_at, self._tz)
+                )
+            return next_at
+
+        schedule.consecutive_errors = 0
+
+        if sub.mvp_status == "watching":
+            watch_since = self._to_aware(sub.mvp_watch_since)
+            if watch_since is not None:
+                first_check = watch_since + timedelta(minutes=MVP_INITIAL_WAIT_MINUTES)
+                base = (
+                    first_check
+                    if now < first_check
+                    else now + timedelta(minutes=MVP_POLL_INTERVAL_MINUTES)
+                )
+            else:
+                base = now + timedelta(minutes=MVP_POLL_INTERVAL_MINUTES)
+            return base + jitter
+
+        if result.is_active:
+            return now + timedelta(minutes=ACTIVE_INTERVAL_MINUTES) + jitter
+
+        if result.next_match_at is None:
+            return now + timedelta(minutes=IDLE_INTERVAL_MINUTES) + jitter
+
+        wake_before_match = result.next_match_at - timedelta(
+            minutes=PRE_MATCH_WAKE_MINUTES
+        )
+        near_boundary = result.next_match_at - timedelta(
+            minutes=NEAR_IDLE_WINDOW_MINUTES
+        )
+        if now >= near_boundary:
+            target = min(
+                now + timedelta(minutes=NEAR_IDLE_INTERVAL_MINUTES),
+                wake_before_match,
+            )
+        else:
+            target = min(
+                now + timedelta(minutes=IDLE_INTERVAL_MINUTES),
+                near_boundary,
+            )
+        return max(now + timedelta(minutes=1), target) + jitter
+
     async def daily_maintenance(self) -> None:
+        refreshed_event_ids: list[str] = []
         async with self._round_lock:
             try:
-                await self._handler.daily_maintenance()
+                refreshed_event_ids = await self._handler.daily_maintenance()
             finally:
-                self.sync_events(wake=True)
+                self.sync_events()
+                now = datetime.now(self._tz)
+                for event_id in refreshed_event_ids:
+                    if event_id in self._events:
+                        self._events[event_id].next_check_at = now
+
+    async def auto_subscribe_big_events_if_due(self) -> list[str]:
+        """启动时按持久化的 last_auto_sub_at 判断是否到期，避免频繁重启重复刷赛事列表。"""
+        last = self._data.get_last_auto_sub_at()
+        if last:
+            try:
+                elapsed = datetime.now() - datetime.fromisoformat(last).replace(
+                    tzinfo=None
+                )
+                if elapsed < timedelta(days=self._config.auto_sub_interval_days):
+                    logger.debug(
+                        f"[HLTV] 距上次自动订阅未满 {self._config.auto_sub_interval_days} 天"
+                        f"（上次：{last}），跳过启动自动订阅"
+                    )
+                    return []
+            except ValueError:
+                logger.warning(
+                    f"[HLTV] last_auto_sub_at 格式无效 ({last})，重新执行自动订阅"
+                )
+        return await self.auto_subscribe_big_events()
 
     async def auto_subscribe_big_events(self) -> list[str]:
         try:

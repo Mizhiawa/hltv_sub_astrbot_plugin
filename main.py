@@ -173,7 +173,7 @@ class HLTVSubPlugin(Star):
                     except HLTVFetchError as e:
                         logger.info(f"[HLTV] 会话准备暂未完成，后续检查自动恢复：{e}")
                     else:
-                        await self.scheduler.auto_subscribe_big_events()
+                        await self.scheduler.auto_subscribe_big_events_if_due()
                 await self.scheduler.daily_maintenance()
             except Exception as e:
                 logger.exception(f"[HLTV] 启动初始化未完成，后续周期检查继续处理: {e}")
