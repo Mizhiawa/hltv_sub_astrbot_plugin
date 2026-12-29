@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
-from contextlib import suppress
 from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timedelta
 from typing import Literal
@@ -221,8 +220,7 @@ class HLTVHandler:
         self._has_active_platform = has_active_platform
         self._initialized_events: set[str] = set()
         self._unavailable_matches: set[str] = set()
-        self._active_matches: dict[str, set[str]] = self._data.get_active_matches()
-        self._active_first_seen: dict[str, datetime] = {}
+        self._active_matches: dict[str, set[str]] = {}
         self._next_map_check_at: dict[str, datetime] = {}
 
     def active_subscriptions(self) -> list[EventSubscription]:
@@ -242,30 +240,14 @@ class HLTVHandler:
         for event_id in list(self._active_matches):
             if event_id not in subscribed:
                 self._active_matches.pop(event_id, None)
-                with suppress(OSError):
-                    self._data.remove_active_matches(event_id)
         tracked = {mid for mids in self._active_matches.values() for mid in mids}
         for mid in list(self._next_map_check_at):
             if mid not in tracked:
                 self._next_map_check_at.pop(mid, None)
-        for mid in list(self._active_first_seen):
-            if mid not in tracked:
-                self._active_first_seen.pop(mid, None)
 
-    def _to_aware(self, iso_ts: str) -> datetime | None:
-        if not iso_ts:
-            return None
-        try:
-            dt = datetime.fromisoformat(iso_ts)
-        except ValueError:
-            return None
+    def _to_aware(self, iso_ts: str) -> datetime:
+        dt = datetime.fromisoformat(iso_ts)
         return dt.astimezone(self._tz) if dt.tzinfo is not None else self._tz.localize(dt)
-
-    def _sync_active_matches(self, event_id: str) -> None:
-        with suppress(OSError):
-            self._data.set_active_matches(
-                event_id, self._active_matches.get(event_id, set())
-            )
 
     def _prune_active_matches(
         self, event_id: str, live_ids: set[str], now: datetime
@@ -278,19 +260,13 @@ class HLTVHandler:
             if self._data.is_notified("results", mid):
                 active.discard(mid)
                 self._next_map_check_at.pop(mid, None)
-                self._active_first_seen.pop(mid, None)
                 continue
             if mid in live_ids:
-                self._active_first_seen.setdefault(mid, now)
                 continue
             started_iso = self._data.get_notified_at("starts", mid)
-            ref_time = self._to_aware(started_iso) if started_iso else None
-            if ref_time is None:
-                ref_time = self._active_first_seen.setdefault(mid, now)
-            if now - ref_time > expire_delta:
+            if started_iso and now - self._to_aware(started_iso) > expire_delta:
                 active.discard(mid)
                 self._next_map_check_at.pop(mid, None)
-                self._active_first_seen.pop(mid, None)
                 logger.debug(
                     f"[HLTV] 待出结果比赛超时清理: event={event_id}, match={mid}"
                 )
@@ -304,12 +280,11 @@ class HLTVHandler:
     ) -> bool:
         cooldown = timedelta(minutes=MAP_COOLDOWN_MINUTES)
         for mid in active:
-            # 已下播/不在直播列表时立刻查结果（覆盖速推/退赛/重启期间完赛）
+            # 已下播/不在直播列表时立刻查结果（覆盖 12min 速推/退赛）
             if mid not in live_ids:
                 return True
             started_iso = self._data.get_notified_at("starts", mid)
-            started_at = self._to_aware(started_iso) if started_iso else None
-            if started_at is None or now - started_at >= cooldown:
+            if started_iso is None or now - self._to_aware(started_iso) >= cooldown:
                 return True
         return False
 
@@ -336,7 +311,6 @@ class HLTVHandler:
             for match in self._due_reminders(event_id, snapshot, result, now):
                 if await self.send_match_reminder(sub, match):
                     self._active_matches.setdefault(event_id, set()).add(match.id)
-                    self._active_first_seen.setdefault(match.id, now)
             if self._data.has_any_map_result_push_groups(
                 event_id, default=self._config.enable_map_result_push
             ):
@@ -353,11 +327,9 @@ class HLTVHandler:
                     if await self.send_match_result(sub, r, check=result):
                         active.discard(r.id)
                         self._next_map_check_at.pop(r.id, None)
-                        self._active_first_seen.pop(r.id, None)
                     else:
                         # stats 尚未同步完或广播失败，保留活跃态确保下轮 3 分钟重试
                         self._active_matches.setdefault(event_id, set()).add(r.id)
-                        self._active_first_seen.setdefault(r.id, now)
             if self._prune_active_matches(event_id, live_ids, now):
                 result.is_active = True
         except HLTVFetchError as e:
@@ -367,8 +339,6 @@ class HLTVHandler:
         except Exception as e:
             result.has_error = True
             logger.exception(f"[HLTV] 检查失败(event={event_id}): {e}")
-        finally:
-            self._sync_active_matches(event_id)
 
         return result
 
@@ -399,7 +369,6 @@ class HLTVHandler:
                 check.is_active = True
                 if not self._data.is_notified("results", h.match_id):
                     self._active_matches.setdefault(event_id, set()).add(h.match_id)
-                    self._active_first_seen.setdefault(h.match_id, now)
                 continue
             if self._data.is_notified("results", h.match_id):
                 continue
@@ -448,7 +417,7 @@ class HLTVHandler:
             next_at = self._next_map_check_at.get(match.id)
             if next_at is None:
                 started_iso = self._data.get_notified_at("starts", match.id)
-                base = (self._to_aware(started_iso) if started_iso else None) or now
+                base = self._to_aware(started_iso) if started_iso else now
                 next_at = base + cooldown
                 self._next_map_check_at[match.id] = next_at
             if now < next_at:
@@ -476,12 +445,8 @@ class HLTVHandler:
         self._mark_existing_results(event_id, results)
 
     def _mark_existing_results(self, event_id: str, results: list[ResultInfo]) -> None:
-        # 跳过持久化恢复的活跃比赛，避免 Bot 重启期间刚好打完的比赛被误标为历史已推送
-        tracked_active = self._active_matches.get(event_id, set())
         count = 0
         for r in results:
-            if r.id in tracked_active:
-                continue
             if not self._data.is_notified("results", r.id):
                 self._data.mark_notified("results", r.id)
                 count += 1

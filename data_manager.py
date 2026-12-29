@@ -118,16 +118,6 @@ class DataManager:
         self._last_auto_sub_at: str = str(
             scheduler_state.get("last_auto_sub_at", "") or ""
         )
-        raw_active = scheduler_state.get("active_matches", {})
-        self._active_matches: dict[str, list[str]] = {}
-        if isinstance(raw_active, dict):
-            for ev_id, mids in raw_active.items():
-                if isinstance(mids, list):
-                    cleaned_mids = sorted(
-                        {str(m).strip() for m in mids if str(m).strip()}
-                    )
-                    if cleaned_mids:
-                        self._active_matches[str(ev_id)] = cleaned_mids
 
         # 将 WebUI 配置中新增的默认群号合并进来（不覆盖群内手动关闭过的记录）
         added_default = False
@@ -146,7 +136,6 @@ class DataManager:
         subscriptions=None,
         notified=None,
         last_auto_sub_at=None,
-        active_matches=None,
     ) -> None:
         groups = self._groups if groups is None else groups
         subscriptions = (
@@ -156,9 +145,6 @@ class DataManager:
         last_auto_sub_at = (
             self._last_auto_sub_at if last_auto_sub_at is None else last_auto_sub_at
         )
-        active_matches = (
-            self._active_matches if active_matches is None else active_matches
-        )
         atomic_write_json(
             self._data_file,
             {
@@ -167,7 +153,6 @@ class DataManager:
                 "scheduler_state": {
                     **{f"notified_{k}": v for k, v in notified.items()},
                     "last_auto_sub_at": last_auto_sub_at,
-                    "active_matches": active_matches,
                 },
             },
         )
@@ -175,7 +160,6 @@ class DataManager:
         self._global_subscriptions = subscriptions
         self._notified = notified
         self._last_auto_sub_at = last_auto_sub_at
-        self._active_matches = active_matches
 
     def is_enabled(self, group_id: str | int) -> bool:
         group = self._groups.get(_norm_group_id(group_id))
@@ -263,12 +247,7 @@ class DataManager:
         remaining = [s for s in self._global_subscriptions if s.event_id != event_id]
         if len(remaining) == len(self._global_subscriptions):
             return False
-        next_active = (
-            {k: v for k, v in self._active_matches.items() if k != event_id}
-            if event_id in self._active_matches
-            else None
-        )
-        self._save(subscriptions=remaining, active_matches=next_active)
+        self._save(subscriptions=remaining)
         return True
 
     def is_subscribed(self, event_id: str) -> bool:
@@ -363,29 +342,6 @@ class DataManager:
 
     def mark_auto_sub_done(self) -> None:
         self._save(last_auto_sub_at=datetime.now().isoformat())
-
-    def get_active_matches(self) -> dict[str, set[str]]:
-        return {ev_id: set(mids) for ev_id, mids in self._active_matches.items()}
-
-    def set_active_matches(
-        self, event_id: str, match_ids: Sequence[str] | set[str]
-    ) -> None:
-        cleaned = sorted({str(m).strip() for m in match_ids if str(m).strip()})
-        current = self._active_matches.get(event_id, [])
-        if cleaned == current:
-            return
-        updated = dict(self._active_matches)
-        if cleaned:
-            updated[event_id] = cleaned
-        else:
-            updated.pop(event_id, None)
-        self._save(active_matches=updated)
-
-    def remove_active_matches(self, event_id: str) -> None:
-        if event_id not in self._active_matches:
-            return
-        updated = {k: v for k, v in self._active_matches.items() if k != event_id}
-        self._save(active_matches=updated)
 
     def cleanup_notified_state(self, ttl_days: int) -> int:
         cutoff = datetime.now() - timedelta(days=max(1, ttl_days))

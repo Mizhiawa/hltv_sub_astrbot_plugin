@@ -118,13 +118,8 @@ class HLTVScheduler:
                 except Exception as exc:
                     logger.exception(f"[HLTV] 自动订阅周期任务异常: {exc}")
 
-    def _to_aware(self, iso_ts: str) -> datetime | None:
-        if not iso_ts:
-            return None
-        try:
-            dt = datetime.fromisoformat(iso_ts)
-        except ValueError:
-            return None
+    def _to_aware(self, iso_ts: str) -> datetime:
+        dt = datetime.fromisoformat(iso_ts)
         return dt.astimezone(self._tz) if dt.tzinfo is not None else self._tz.localize(dt)
 
     def sync_events(self, *, wake: bool = False) -> None:
@@ -152,10 +147,7 @@ class HLTVScheduler:
             return
         if not self._had_receivers:
             self._had_receivers = True
-            if not self._data.get_all_subscribed_event_ids():
-                await self.auto_subscribe_big_events()
-            else:
-                await self.auto_subscribe_big_events_if_due()
+            await self.auto_subscribe_big_events()
         self.sync_events()
         for event_id in sorted(self._events):
             schedule = self._events.get(event_id)
@@ -221,15 +213,12 @@ class HLTVScheduler:
 
         if sub.mvp_status == "watching":
             watch_since = self._to_aware(sub.mvp_watch_since)
-            if watch_since is not None:
-                first_check = watch_since + timedelta(minutes=MVP_INITIAL_WAIT_MINUTES)
-                base = (
-                    first_check
-                    if now < first_check
-                    else now + timedelta(minutes=MVP_POLL_INTERVAL_MINUTES)
-                )
-            else:
-                base = now + timedelta(minutes=MVP_POLL_INTERVAL_MINUTES)
+            first_check = watch_since + timedelta(minutes=MVP_INITIAL_WAIT_MINUTES)
+            base = (
+                first_check
+                if now < first_check
+                else now + timedelta(minutes=MVP_POLL_INTERVAL_MINUTES)
+            )
             return base + jitter
 
         if result.is_active:
@@ -273,9 +262,7 @@ class HLTVScheduler:
         last = self._data.get_last_auto_sub_at()
         if last:
             try:
-                elapsed = datetime.now() - datetime.fromisoformat(last).replace(
-                    tzinfo=None
-                )
+                elapsed = datetime.now() - datetime.fromisoformat(last)
                 if elapsed < timedelta(days=self._config.auto_sub_interval_days):
                     logger.debug(
                         f"[HLTV] 距上次自动订阅未满 {self._config.auto_sub_interval_days} 天"
